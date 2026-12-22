@@ -1,0 +1,72 @@
+name: rv64gc-ada Full Verify
+
+on:
+  push:
+    branches: [ main, "arena/**" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      run_linux_boot:
+        description: "Run OpenSBI + minimal Linux kernel boot stage"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install EDA & RISC-V toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator yosys g++ make python3 gcc-riscv64-unknown-elf || true
+
+      - name: Static SystemVerilog check
+        run: python3 scripts/static_sv_check.py
+
+      - name: Host Golden Oracle & 50k stress test
+        run: make -j1 oracle_test
+
+      - name: Verilator strict lint (all RTL)
+        run: bash scripts/lint.sh
+
+      - name: Yosys synthesis telemetry
+        run: bash scripts/synth_telemetry.sh
+
+      - name: Verilator unit test — alu
+        run: |
+          verilator --cc --exe --build -j 1 -O1 rtl/common/rv64_pkg.sv rtl/core/alu.sv tb/unit/tb_alu.cpp --top-module alu
+          ./obj_dir/Valu
+
+      - name: Verilator unit test — regfile
+        run: |
+          verilator --cc --exe --build -j 1 -O1 rtl/core/regfile.sv tb/unit/tb_regfile.cpp --top-module regfile
+          ./obj_dir/Vregfile
+
+      - name: Verilator unit test — imm_gen
+        run: |
+          verilator --cc --exe --build -j 1 -O1 rtl/common/rv64_pkg.sv rtl/core/imm_gen.sv tb/unit/tb_imm_gen.cpp --top-module imm_gen
+          ./obj_dir/Vimm_gen
+
+      - name: Verilator unit test — branch_unit
+        run: |
+          verilator --cc --exe --build -j 1 -O1 rtl/common/rv64_pkg.sv rtl/core/branch_unit.sv tb/unit/tb_branch_unit.cpp --top-module branch_unit
+          ./obj_dir/Vbranch_unit
+
+      - name: Verilator unit test — decoder
+        run: |
+          verilator --cc --exe --build -j 1 -O1 rtl/common/rv64_pkg.sv rtl/core/decoder.sv tb/unit/tb_decoder.cpp --top-module decoder
+          ./obj_dir/Vdecoder
+
+      - name: Verilator unit test — hazard_unit
+        run: |
+          verilator --cc --exe --build -j 1 -O1 rtl/common/rv64_pkg.sv rtl/core/hazard_unit.sv tb/unit/tb_hazard_unit.cpp --top-module hazard_unit
+          ./obj_dir/Vhazard_unit
+
+      - name: Verilator unit test — lsu
+        run: |
+          verilator --cc --exe --build -j 1 -O1 rtl/core/lsu.sv tb/unit/tb_lsu.cpp --top-module lsu
+          ./obj_dir/Vlsu
