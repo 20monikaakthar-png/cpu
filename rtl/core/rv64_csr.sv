@@ -78,7 +78,9 @@ module rv64_csr
             default: wval = csr_rdata;
         endcase
 
-        trap_vector = mtvec_q;
+        trap_vector = ((priv_q <= PRIV_S) &&
+                       ((trap_cause[63] && mideleg_q[trap_cause[5:0]]) ||
+                        (!trap_cause[63] && medeleg_q[trap_cause[5:0]]))) ? stvec_q : mtvec_q;
         epc_out     = mret_valid ? mepc_q : sepc_q;
         satp_out    = satp_q;
         irq_pending = (|(mie_q & (mip_q | {52'd0, irq_m_ext, 3'b0, irq_m_timer, 3'b0, irq_m_soft, 3'b0}))) && mstatus_q[3];
@@ -109,13 +111,25 @@ module rv64_csr
             mcycle_q <= mcycle_q + 64'd1;
 
             if (trap_valid) begin
-                mepc_q      <= trap_pc;
-                mcause_q    <= trap_cause;
-                mtval_q     <= trap_tval;
-                mstatus_q[7] <= mstatus_q[3]; // MPIE <= MIE
-                mstatus_q[3] <= 1'b0;         // MIE <= 0
-                mstatus_q[12:11] <= priv_q;   // MPP <= current priv
-                priv_q      <= PRIV_M;
+                if ((priv_q <= PRIV_S) &&
+                    ((trap_cause[63] && mideleg_q[trap_cause[5:0]]) ||
+                     (!trap_cause[63] && medeleg_q[trap_cause[5:0]]))) begin
+                    sepc_q       <= trap_pc;
+                    scause_q     <= trap_cause;
+                    stval_q      <= trap_tval;
+                    mstatus_q[5] <= mstatus_q[1];    // SPIE <= SIE
+                    mstatus_q[1] <= 1'b0;            // SIE <= 0
+                    mstatus_q[8] <= (priv_q == PRIV_S); // SPP <= current priv
+                    priv_q       <= PRIV_S;
+                end else begin
+                    mepc_q           <= trap_pc;
+                    mcause_q         <= trap_cause;
+                    mtval_q          <= trap_tval;
+                    mstatus_q[7]     <= mstatus_q[3]; // MPIE <= MIE
+                    mstatus_q[3]     <= 1'b0;         // MIE <= 0
+                    mstatus_q[12:11] <= priv_q;       // MPP <= current priv
+                    priv_q           <= PRIV_M;
+                end
             end else if (mret_valid) begin
                 mstatus_q[3]     <= mstatus_q[7];
                 mstatus_q[7]     <= 1'b1;
