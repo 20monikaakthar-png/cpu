@@ -1,0 +1,37 @@
+name: rv64gc-ada CI
+
+on:
+  push:
+    branches: [ main, "arena/**" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      run_linux_boot:
+        description: "Run OpenSBI + minimal Linux kernel boot stage"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install EDA & toolchain packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator yosys g++ make python3 gcc-riscv64-unknown-elf || true
+
+      - name: Static SystemVerilog hygiene check
+        run: python3 scripts/sv_hygiene_check.py
+
+      - name: Golden Oracle & 50k randomized stress test
+        run: make -j1 oracle_test
+
+      - name: Verilator strict lint
+        run: bash scripts/lint.sh
+
+      - name: Yosys synthesis & area telemetry
+        run: bash scripts/synth_telemetry.sh
