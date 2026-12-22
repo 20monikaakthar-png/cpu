@@ -31,9 +31,13 @@ module rv64_csr
 
     priv_e       priv_q;
     logic [63:0] mstatus_q, mie_q, mip_q, mtvec_q, mscratch_q, mepc_q, mcause_q, mtval_q;
-    logic [63:0] medeleg_q, mideleg_q;
-    logic [63:0] stvec_q, sscratch_q, sepc_q, scause_q, stval_q, satp_q;
+    logic [63:0] medeleg_q, mideleg_q, mcounteren_q;
+    logic [63:0] stvec_q, sscratch_q, sepc_q, scause_q, stval_q, satp_q, scounteren_q;
     logic [63:0] mcycle_q, minstret_q;
+    logic [63:0] misa_val;
+    logic [63:0] sstatus_mask;
+    assign misa_val     = 64'h8000_0000_0014_1105; // RV64IMAC + S + U
+    assign sstatus_mask = 64'h0000_0003_000D_E762;
 
     logic [63:0] wval;
     logic [1:0]  req_priv;
@@ -50,20 +54,26 @@ module rv64_csr
 
         unique case (csr_addr)
             12'h300: csr_rdata = mstatus_q;
+            12'h301: csr_rdata = misa_val;
             12'h302: csr_rdata = medeleg_q;
             12'h303: csr_rdata = mideleg_q;
             12'h304: csr_rdata = mie_q;
             12'h305: csr_rdata = mtvec_q;
+            12'h306: csr_rdata = mcounteren_q;
             12'h340: csr_rdata = mscratch_q;
             12'h341: csr_rdata = mepc_q;
             12'h342: csr_rdata = mcause_q;
             12'h343: csr_rdata = mtval_q;
             12'h344: csr_rdata = mip_q | {52'd0, irq_m_ext, 3'b0, irq_m_timer, 3'b0, irq_m_soft, 3'b0};
+            12'h100: csr_rdata = mstatus_q & sstatus_mask;
+            12'h104: csr_rdata = mie_q & mideleg_q;
             12'h105: csr_rdata = stvec_q;
+            12'h106: csr_rdata = scounteren_q;
             12'h140: csr_rdata = sscratch_q;
             12'h141: csr_rdata = sepc_q;
             12'h142: csr_rdata = scause_q;
             12'h143: csr_rdata = stval_q;
+            12'h144: csr_rdata = (mip_q | {52'd0, irq_m_ext, 3'b0, irq_m_timer, 3'b0, irq_m_soft, 3'b0}) & mideleg_q;
             12'h180: csr_rdata = satp_q;
             12'hB00, 12'hC00: csr_rdata = mcycle_q;
             12'hB02, 12'hC02: csr_rdata = minstret_q;
@@ -99,7 +109,9 @@ module rv64_csr
             mtval_q    <= 64'd0;
             medeleg_q  <= 64'd0;
             mideleg_q  <= 64'd0;
+            mcounteren_q <= 64'd0;
             stvec_q    <= 64'd0;
+            scounteren_q <= 64'd0;
             sscratch_q <= 64'd0;
             sepc_q     <= 64'd0;
             scause_q   <= 64'd0;
@@ -144,12 +156,16 @@ module rv64_csr
                     12'h303: mideleg_q  <= wval;
                     12'h304: mie_q      <= wval;
                     12'h305: mtvec_q    <= wval;
+                    12'h306: mcounteren_q <= wval;
                     12'h340: mscratch_q <= wval;
                     12'h341: mepc_q     <= wval;
                     12'h342: mcause_q   <= wval;
                     12'h343: mtval_q    <= wval;
                     12'h344: mip_q      <= wval;
+                    12'h100: mstatus_q  <= (mstatus_q & ~sstatus_mask) | (wval & sstatus_mask);
+                    12'h104: mie_q      <= (mie_q & ~mideleg_q) | (wval & mideleg_q);
                     12'h105: stvec_q    <= wval;
+                    12'h106: scounteren_q <= wval;
                     12'h140: sscratch_q <= wval;
                     12'h141: sepc_q     <= wval;
                     12'h142: scause_q   <= wval;
