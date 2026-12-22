@@ -1,4 +1,4 @@
-// rv64_core.sv — 5-stage in-order pipelined RV64I core (with M/A/C/CSR hooks)
+// rv64_core.sv — Integrated 5-stage RV64GC-capable core (I + M + A + C + CSR + Sv39)
 module rv64_core
     import rv64_pkg::*;
 (
@@ -15,6 +15,10 @@ module rv64_core
     output logic        dmem_we,
     output logic        dmem_re,
     input  logic [63:0] dmem_rdata,
+    // External interrupt inputs
+    input  logic        irq_m_soft,
+    input  logic        irq_m_timer,
+    input  logic        irq_m_ext,
     // Differential retire trace outputs
     output logic        retire_valid,
     output logic [63:0] retire_pc,
@@ -29,6 +33,16 @@ module rv64_core
 
     // PC & IF stage
     logic [63:0] pc_q, pc_next;
+    logic [31:0] if_instr_decomp;
+    logic        if_is_compressed, if_illegal_c;
+
+    rv64_c_decomp u_c_decomp (
+        .instr_c       (imem_rdata[15:0]),
+        .instr_out     (if_instr_decomp),
+        .is_compressed (if_is_compressed),
+        .illegal_c     (if_illegal_c)
+    );
+
     assign imem_addr  = pc_q;
     assign imem_valid = 1'b1;
 
@@ -36,6 +50,7 @@ module rv64_core
     logic        if_id_valid;
     logic [63:0] if_id_pc;
     logic [31:0] if_id_instr;
+    logic        if_id_is_comp;
 
     // ID stage wires
     ctrl_t       id_ctrl;
@@ -61,6 +76,25 @@ module rv64_core
     logic        ex_take_branch;
     logic [63:0] ex_target_pc;
 
+    // M-extension unit
+    logic        muldiv_busy, muldiv_done;
+    logic [63:0] muldiv_result;
+    logic        muldiv_start;
+    assign muldiv_start = id_ex_valid && id_ex_ctrl.is_muldiv && !muldiv_busy && !muldiv_done;
+
+    rv64_muldiv u_muldiv (
+        .clk     (clk),
+        .rst     (rst),
+        .start   (muldiv_start),
+        .funct3  (id_ex_instr[14:12]),
+        .is_word (id_ex_ctrl.is_word),
+        .op_a    (ex_rs1_fwd),
+        .op_b    (ex_rs2_fwd),
+        .busy    (muldiv_busy),
+        .done    (muldiv_done),
+        .result  (muldiv_result)
+    );
+
     // EX/MEM pipeline register
     logic        ex_mem_valid;
     logic [63:0] ex_mem_pc;
@@ -75,6 +109,93 @@ module rv64_core
     logic [7:0]  mem_wmask;
     logic        mem_misaligned_load, mem_misaligned_store;
     logic [63:0] mem_wb_data;
+
+    // A-extension unit
+    logic        amo_mem_we;
+    logic [63:0] amo_mem_wdata, amo_rd_result;
+
+    rv64_amo u_amo (
+        .clk         (clk),
+        .rst         (rst),
+        .amo_valid   (ex_mem_valid && ex_mem_ctrl.is_amo),
+        .amo_funct5  (ex_mem_instr[31:27]),
+        .is_word     (ex_mem_ctrl.mem_size == 2'd2),
+        .addr        (ex_mem_alu_res),
+        .rs2_data    (ex_mem_store_data),
+        .mem_rdata   (dmem_rdata),
+        .trap_ret    (ex_mem_valid && (ex_mem_ctrl.is_mret || ex_mem_ctrl.is_sret)),
+        .other_store (ex_mem_valid && ex_mem_ctrl.mem_write && !ex_mem_ctrl.is_amo),
+        .mem_we      (amo_mem_we),
+        .mem_wdata   (amo_mem_wdata),
+        .rd_result   (amo_rd_result)
+    );
+
+    // CSR & Trap Controller
+    priv_e       priv_mode;
+    logic [63:0] csr_rdata, trap_vector, epc_out, satp_out;
+    logic        csr_illegal, irq_pending;
+    logic        trap_valid;
+    logic [63:0] trap_cause;
+
+    assign trap_valid = ex_mem_valid && (ex_mem_ctrl.is_ecall || ex_mem_ctrl.is_ebreak || ex_mem_ctrl.illegal || mem_misaligned_load || mem_misaligned_store || irq_pending);
+    always_comb begin
+        if (irq_pending)               trap_cause = IRQ_M_TIMER;
+        else if (ex_mem_ctrl.is_ecall) trap_cause = EXC_ECALL_M;
+        else if (ex_mem_ctrl.is_ebreak)trap_cause = EXC_BREAKPOINT;
+        else if (mem_misaligned_load)  trap_cause = EXC_LOAD_MISALIGN;
+        else if (mem_misaligned_store) trap_cause = EXC_STORE_MISALIGN;
+        else                           trap_cause = EXC_ILLEGAL_INSTR;
+    end
+
+    rv64_csr u_csr (
+        .clk         (clk),
+        .rst         (rst),
+        .csr_en      (ex_mem_valid && ex_mem_ctrl.is_csr),
+        .csr_addr    (ex_mem_instr[31:20]),
+        .csr_op      (ex_mem_instr[14:12]),
+        .csr_wdata   (ex_mem_store_data),
+        .csr_rdata   (csr_rdata),
+        .csr_illegal (csr_illegal),
+        .trap_valid  (trap_valid),
+        .trap_cause  (trap_cause),
+        .trap_pc     (ex_mem_pc),
+        .trap_tval   (ex_mem_alu_res),
+        .mret_valid  (ex_mem_valid && ex_mem_ctrl.is_mret),
+        .sret_valid  (ex_mem_valid && ex_mem_ctrl.is_sret),
+        .irq_m_timer (irq_m_timer),
+        .irq_m_soft  (irq_m_soft),
+        .irq_m_ext   (irq_m_ext),
+        .priv_mode   (priv_mode),
+        .trap_vector (trap_vector),
+        .epc_out     (epc_out),
+        .satp_out    (satp_out),
+        .irq_pending (irq_pending)
+    );
+
+    // Sv39 MMU (data path hook)
+    logic        mmu_busy, mmu_resp_valid, mmu_page_fault;
+    logic [63:0] mmu_paddr, mmu_ptw_addr;
+    logic        mmu_ptw_req;
+
+    rv64_mmu_sv39 u_mmu (
+        .clk            (clk),
+        .rst            (rst),
+        .satp           (satp_out),
+        .sfence_vma     (ex_mem_valid && ex_mem_ctrl.is_sfence),
+        .req_valid      (ex_mem_valid && (ex_mem_ctrl.mem_read || ex_mem_ctrl.mem_write)),
+        .req_vaddr      (ex_mem_alu_res),
+        .req_is_write   (ex_mem_ctrl.mem_write),
+        .req_is_exec    (1'b0),
+        .req_is_user    (priv_mode == PRIV_U),
+        .ptw_req        (mmu_ptw_req),
+        .ptw_addr       (mmu_ptw_addr),
+        .ptw_resp_valid (1'b1),
+        .ptw_rdata      (dmem_rdata),
+        .resp_paddr     (mmu_paddr),
+        .resp_valid     (mmu_resp_valid),
+        .busy           (mmu_busy),
+        .page_fault     (mmu_page_fault)
+    );
 
     // MEM/WB pipeline register
     logic        mem_wb_valid;
@@ -98,12 +219,12 @@ module rv64_core
         .ex_rs2         (id_ex_rs2),
         .ex_rd          (id_ex_rd),
         .ex_mem_read    (id_ex_ctrl.mem_read),
-        .ex_take_branch (id_ex_valid && ex_take_branch),
-        .ex_busy        (1'b0),
+        .ex_take_branch ((id_ex_valid && ex_take_branch) || trap_valid),
+        .ex_busy        (muldiv_busy),
         .mem_valid      (ex_mem_valid),
         .mem_rd         (ex_mem_rd),
         .mem_rd_we      (ex_mem_ctrl.rd_we),
-        .mem_busy       (1'b0),
+        .mem_busy       (mmu_busy),
         .wb_valid       (mem_wb_valid),
         .wb_rd          (mem_wb_rd),
         .wb_rd_we       (mem_wb_rd_we),
@@ -183,7 +304,7 @@ module rv64_core
 
     // LSU in MEM stage
     rv64_lsu u_lsu (
-        .addr             (ex_mem_alu_res),
+        .addr             (mmu_paddr),
         .store_data       (ex_mem_store_data),
         .mem_size         (ex_mem_ctrl.mem_size),
         .mem_unsigned     (ex_mem_ctrl.mem_unsigned),
@@ -197,22 +318,26 @@ module rv64_core
         .misaligned_store (mem_misaligned_store)
     );
 
-    assign dmem_addr  = ex_mem_alu_res;
-    assign dmem_wdata = mem_wdata_aligned;
-    assign dmem_wmask = mem_wmask;
-    assign dmem_we    = ex_mem_valid && ex_mem_ctrl.mem_write && !mem_misaligned_store;
-    assign dmem_re    = ex_mem_valid && ex_mem_ctrl.mem_read  && !mem_misaligned_load;
+    assign dmem_addr  = mmu_ptw_req ? mmu_ptw_addr : mmu_paddr;
+    assign dmem_wdata = ex_mem_ctrl.is_amo ? amo_mem_wdata : mem_wdata_aligned;
+    assign dmem_wmask = ex_mem_ctrl.is_amo ? 8'hFF : mem_wmask;
+    assign dmem_we    = ex_mem_valid && ((ex_mem_ctrl.mem_write && !mem_misaligned_store) || amo_mem_we);
+    assign dmem_re    = (ex_mem_valid && (ex_mem_ctrl.mem_read || ex_mem_ctrl.is_amo) && !mem_misaligned_load) || mmu_ptw_req;
 
     always_comb begin
-        if (ex_mem_ctrl.wb_from_mem)      mem_wb_data = mem_rdata_ext;
-        else if (ex_mem_ctrl.wb_from_pc4) mem_wb_data = ex_mem_pc + 64'd4;
+        if (ex_mem_ctrl.is_csr)           mem_wb_data = csr_rdata;
+        else if (ex_mem_ctrl.is_amo)      mem_wb_data = amo_rd_result;
+        else if (ex_mem_ctrl.wb_from_mem) mem_wb_data = mem_rdata_ext;
+        else if (ex_mem_ctrl.wb_from_pc4) mem_wb_data = ex_mem_pc + (if_id_is_comp ? 64'd2 : 64'd4);
         else                              mem_wb_data = ex_mem_alu_res;
     end
 
     // Next PC logic
     always_comb begin
-        if (ex_take_branch && id_ex_valid) pc_next = ex_target_pc;
-        else                               pc_next = pc_q + 64'd4;
+        if (trap_valid)                                                pc_next = trap_vector;
+        else if (ex_mem_valid && (ex_mem_ctrl.is_mret || ex_mem_ctrl.is_sret)) pc_next = epc_out;
+        else if (ex_take_branch && id_ex_valid)                        pc_next = ex_target_pc;
+        else                                                           pc_next = pc_q + (if_is_compressed ? 64'd2 : 64'd4);
     end
 
     // Sequential pipeline registers
@@ -222,6 +347,7 @@ module rv64_core
             if_id_valid      <= 1'b0;
             if_id_pc         <= 64'd0;
             if_id_instr      <= 32'd0;
+            if_id_is_comp    <= 1'b0;
             id_ex_valid      <= 1'b0;
             id_ex_pc         <= 64'd0;
             id_ex_instr      <= 32'd0;
@@ -249,21 +375,17 @@ module rv64_core
             mem_wb_mem_wdata <= 64'd0;
             mem_wb_mem_wmask <= 8'd0;
         end else begin
-            // PC update
-            if (!stall_if) begin
-                pc_q <= pc_next;
-            end
+            if (!stall_if) pc_q <= pc_next;
 
-            // IF/ID
             if (flush_id) begin
                 if_id_valid <= 1'b0;
             end else if (!stall_id) begin
-                if_id_valid <= 1'b1;
-                if_id_pc    <= pc_q;
-                if_id_instr <= imem_rdata;
+                if_id_valid   <= 1'b1;
+                if_id_pc      <= pc_q;
+                if_id_instr   <= if_is_compressed ? if_instr_decomp : imem_rdata;
+                if_id_is_comp <= if_is_compressed;
             end
 
-            // ID/EX
             if (flush_ex) begin
                 id_ex_valid <= 1'b0;
                 id_ex_ctrl  <= '0;
@@ -280,31 +402,28 @@ module rv64_core
                 id_ex_imm      <= id_imm;
             end
 
-            // EX/MEM
             if (!stall_ex) begin
                 ex_mem_valid      <= id_ex_valid;
                 ex_mem_pc         <= id_ex_pc;
                 ex_mem_instr      <= id_ex_instr;
                 ex_mem_ctrl       <= id_ex_ctrl;
                 ex_mem_rd         <= id_ex_rd;
-                ex_mem_alu_res    <= ex_alu_res;
+                ex_mem_alu_res    <= id_ex_ctrl.is_muldiv ? muldiv_result : ex_alu_res;
                 ex_mem_store_data <= ex_rs2_fwd;
             end
 
-            // MEM/WB
-            mem_wb_valid     <= ex_mem_valid;
+            mem_wb_valid     <= ex_mem_valid && !trap_valid;
             mem_wb_pc        <= ex_mem_pc;
             mem_wb_instr     <= ex_mem_instr;
             mem_wb_rd        <= ex_mem_rd;
             mem_wb_rd_we     <= ex_mem_ctrl.rd_we;
             mem_wb_result    <= mem_wb_data;
-            mem_wb_mem_addr  <= ex_mem_alu_res;
-            mem_wb_mem_wdata <= mem_wdata_aligned;
-            mem_wb_mem_wmask <= dmem_we ? mem_wmask : 8'd0;
+            mem_wb_mem_addr  <= mmu_paddr;
+            mem_wb_mem_wdata <= dmem_wdata;
+            mem_wb_mem_wmask <= dmem_we ? dmem_wmask : 8'd0;
         end
     end
 
-    // Retire trace outputs
     assign retire_valid     = mem_wb_valid;
     assign retire_pc        = mem_wb_pc;
     assign retire_instr     = mem_wb_instr;
